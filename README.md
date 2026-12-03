@@ -1,4 +1,4 @@
-# uboot
+# param02
 
 **Cut the power, land in TWRP.**
 
@@ -48,6 +48,24 @@ first. On the bench it set it 32 to 80 ms before such a crash.
 | --- | --- |
 | `0x02` | recovery |
 | `0x00` | Android, or charger mode if only USB power is present |
+
+## What is not understood
+
+This works, but nobody knows yet why. Keep that in mind before you rely on it.
+
+- **What sets the byte back to `00` is unknown.** A clean reboot leaves it at
+  `00` by the time the kernel starts. A power cut, a shutdown and a fatal
+  reset keep `02`. So the reset happens somewhere on the clean-reboot path,
+  either in the kernel's restart code or in the bootloader. That is a guess
+  from these observations, not a finding.
+- **The few seconds of re-checking are insurance, not a fix.** They cover a
+  writer during boot in case there is one. None has been identified.
+- **The selector is undocumented bootloader behaviour.** A bootloader update
+  can change it or drop it without notice. The device list is keyed on the
+  exact bootloader version for that reason, and `paramctl` refuses other
+  versions. The wrapper itself only checks the partition's name and size.
+  After any firmware update, check `paramctl status` and test a power cut
+  again before you trust it.
 
 ## What is in this repository
 

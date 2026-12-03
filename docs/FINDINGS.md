@@ -53,6 +53,13 @@ appears to belong to the bootloader only.
   rebooting about 6 s into the boot. That reboot set the selector back to
   `00`, so a power cut a few seconds later landed in Android. Whether charger
   mode reboots by itself without such a service is **unknown**.
+- **hypothesis:** putting the above together, the selector is kept by a
+  power cut, a shutdown and a fatal reset, and only a clean reboot brings it
+  back to `00`. The reset is therefore likely on the clean-reboot path: the
+  kernel's restart code, or the bootloader acting on how the last boot ended.
+  Not tested. A way to tell them apart: arm `02` from recovery, then compare
+  `reboot`, `echo b > /proc/sysrq-trigger` and a forced panic, reading the
+  bootloader's `PARAM Flag` line after each.
 - **unknown:** whether the standard Android bootloader message in `misc`
   (`boot-recovery`) is honoured on a cold power-on on this model. If it is,
   it would be a more portable mechanism.
