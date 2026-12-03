@@ -1,0 +1,328 @@
+#!/system/bin/sh
+# paramctl - read and set the recovery-boot selector in the Samsung `param`
+# partition, so that a clean cold power-on starts the recovery (e.g. TWRP).
+#
+# Copyright (C) 2026 twrp-first contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# POSIX sh. Runs under Android toybox/mksh, TWRP busybox, and dash/bash for
+# the offline tests. It only ever WRITES one byte: offset 0 of `param`.
+#
+# Usage: paramctl [--force] [--quiet] <command>
+#   status         show the selector, debug_level, force_upload and checks
+#   check          exit 0 if this device is supported and safe to arm
+#   backup <dir>   copy the whole partition to <dir> with a sha256 file
+#   arm            selector 00 -> 02 (next clean cold power-on: recovery)
+#   disarm         selector 02 -> 00 (next clean cold power-on: normal)
+#
+# Exit codes: 0 ok, 1 usage, 2 unsupported device, 3 unexpected partition
+# content (nothing written), 4 write or readback failure, 5 not root,
+# 6 another paramctl holds the lock, 7 this shell's tools are unusable.
+
+set -u
+
+VERSION=0.1.0
+SEL_OFF=0
+DEBUG_OFF=9437184        # 0x900000, 4 ASCII bytes: DLOW / DMID / DHIG
+UPLOAD_OFF=9438196       # 0x9003f4, 1 byte: 00 off / 05 on
+
+FORCE=0
+QUIET=0
+
+say()  { [ "$QUIET" = 1 ] || printf '%s\n' "$*"; }
+warn() { printf 'paramctl: warning: %s\n' "$*" >&2; }
+die()  { code=$1; shift; printf 'paramctl: %s\n' "$*" >&2; exit "$code"; }
+
+# --- Environment (overridable only in test mode) ---------------------------
+
+if [ "${TWRPFIRST_TEST:-0}" = 1 ]; then
+  PARAM_DEV=${TWRPFIRST_PARAM_DEV:?test mode needs TWRPFIRST_PARAM_DEV}
+  BOOTLOADER=${TWRPFIRST_BOOTLOADER:-}
+  KNOWN=${TWRPFIRST_KNOWN:?test mode needs TWRPFIRST_KNOWN}
+  LOCKDIR=${TWRPFIRST_LOCKDIR:-/dev/.paramctl.lock}
+else
+  LOCKDIR=/dev/.paramctl.lock
+  PARAM_DEV=/dev/block/by-name/param
+  BOOTLOADER=$(getprop ro.boot.bootloader 2>/dev/null)
+  KNOWN=${TWRPFIRST_KNOWN:-$(dirname "$0")/known-devices.txt}
+fi
+
+# --- Helpers ----------------------------------------------------------------
+
+# hexbytes OFFSET COUNT -> lowercase hex, no spaces
+# Reads one aligned 4 KiB block, then cuts the bytes out of it, so that no
+# dd implementation has to skip megabytes one byte at a time.
+readbytes() {
+  dd if="$PARAM_DEV" bs=4096 skip=$(($1 / 4096)) count=1 2>/dev/null |
+    dd bs=1 skip=$(($1 % 4096)) count="$2" 2>/dev/null
+}
+
+# Only dd, od and shell builtins: some toybox builds (Android, TWRP) lack tr
+# and awk. The unquoted $(...) splits od's output; printf joins the words.
+hexbytes() {
+  # shellcheck disable=SC2046
+  printf '%s' $(readbytes "$1" "$2" | od -An -tx1)
+}
+
+# debug_level -> DLOW / DMID / DHIG, or the raw hex if unknown
+debug_level() {
+  case $(hexbytes $DEBUG_OFF 4) in
+    444c4f57) echo DLOW ;;
+    444d4944) echo DMID ;;
+    44484947) echo DHIG ;;
+    *) hexbytes $DEBUG_OFF 4 ;;
+  esac
+}
+
+param_size() {
+  if [ "${TWRPFIRST_TEST:-0}" = 1 ]; then
+    echo $(($(wc -c < "$PARAM_DEV")))
+    return
+  fi
+  real=$(readlink -f "$PARAM_DEV" 2>/dev/null) || return 1
+  [ -b "$real" ] || return 1
+  name=${real##*/}
+  sectors=$(cat "/sys/class/block/$name/size" 2>/dev/null) || return 1
+  echo $((sectors * 512))
+}
+
+# expected_size -> size from known-devices.txt for this bootloader, or empty
+expected_size() {
+  [ -n "$BOOTLOADER" ] && [ -r "$KNOWN" ] || return 0
+  # format: <bootloader> <param size in bytes> [comment]. Plain shell: toybox
+  # (Android) has no awk.
+  while read -r bl bytes _rest; do
+    case "$bl" in ''|'#'*) continue ;; esac
+    if [ "$bl" = "$BOOTLOADER" ]; then
+      echo "$bytes"
+      return 0
+    fi
+  done < "$KNOWN"
+}
+
+# Effective uid. toybox id fails without /etc/passwd (some recoveries), so
+# fall back to /proc, read with the shell builtin.
+current_uid() {
+  uid=$(id -u 2>/dev/null)
+  if [ -z "$uid" ]; then
+    while read -r key _real eff _rest; do
+      if [ "$key" = "Uid:" ]; then uid=$eff; break; fi
+    done < /proc/self/status
+  fi
+  echo "$uid"
+}
+
+require_root() {
+  [ "${TWRPFIRST_TEST:-0}" = 1 ] && return 0
+  [ "$(current_uid)" = 0 ] || die 5 "must run as root"
+}
+
+# supported -> 0 if this exact bootloader is listed and the partition size
+# matches. Sets REASON otherwise.
+supported() {
+  REASON=
+  size=$(param_size) || { REASON="cannot find the param partition"; return 1; }
+  want=$(expected_size)
+  if [ -z "$want" ]; then
+    REASON="bootloader '${BOOTLOADER:-unknown}' is not in the tested list"
+    return 1
+  fi
+  if [ "$size" != "$want" ]; then
+    REASON="param is $size bytes, expected $want for $BOOTLOADER"
+    return 1
+  fi
+  return 0
+}
+
+gate() {
+  if supported; then return 0; fi
+  if [ "$FORCE" = 1 ]; then
+    # --force skips the device list only: never the size of a listed
+    # bootloader, never the content checks below.
+    param_size >/dev/null || die 2 "$REASON"
+    [ -z "$(expected_size)" ] || die 2 "$REASON"
+    warn "$REASON; continuing because of --force"
+    return 0
+  fi
+  die 2 "$REASON (use --force only if you know what you are doing)"
+}
+
+LOCKED=0
+unlock() {
+  if [ "$LOCKED" = 1 ]; then
+    rm -f "$LOCKDIR/byte"
+    rmdir "$LOCKDIR" 2>/dev/null
+    LOCKED=0
+  fi
+}
+
+lock() {
+  # A signal must end the run, not let it carry on without the lock.
+  trap 'unlock' EXIT
+  trap 'unlock; exit 130' INT
+  trap 'unlock; exit 143' TERM HUP
+  i=0
+  until mkdir "$LOCKDIR" 2>/dev/null; do
+    i=$((i + 1))
+    [ "$i" -ge 50 ] && die 6 "lock $LOCKDIR is held; remove it if no paramctl is running"
+    sleep 0.1 2>/dev/null || sleep 1
+  done
+  LOCKED=1
+}
+
+# The selector is read with od; a minimal busybox od cannot do -An -tx1.
+check_tools() {
+  # shellcheck disable=SC2046
+  [ "$(printf '%s' $(printf '\002' | od -An -tx1 2>/dev/null))" = 02 ] ||
+    die 7 "this shell's od cannot print hex bytes (od -An -tx1); use another shell or toolbox"
+}
+
+# Make the readback come from the device, not from the page cache.
+drop_caches() {
+  [ "${TWRPFIRST_TEST:-0}" = 1 ] && return 0
+  sync
+  blockdev --flushbufs "$PARAM_DEV" 2>/dev/null && return 0
+  { echo 3 > /proc/sys/vm/drop_caches; } 2>/dev/null && return 0
+  warn "could not drop the block cache; the readback may come from memory"
+}
+
+# set_selector FROM TO : write TO only if the byte is FROM (or already TO)
+set_selector() {
+  from=$1 to=$2
+  require_root
+  gate
+  lock
+  now=$(hexbytes $SEL_OFF 1)
+  if [ "$now" = "$to" ]; then
+    say "selector already $to"
+    return 0
+  fi
+  [ "$now" = "$from" ] || die 3 "selector is '$now', expected $from or $to; nothing written"
+  # Stage the byte in a file and prove it is exactly what we mean before it
+  # goes anywhere near param: a shell whose printf mishandles escapes must
+  # not be able to write a wrong byte.
+  stage="$LOCKDIR/byte"
+  case "$to" in
+    00) printf '\000' > "$stage" ;;
+    02) printf '\002' > "$stage" ;;
+    *) die 3 "refusing to write selector value $to" ;;
+  esac
+  if [ "${TWRPFIRST_TEST:-0}" = 1 ] && [ "${TWRPFIRST_TEST_CORRUPT_STAGE:-0}" = 1 ]; then
+    printf 'x' >> "$stage"
+  fi
+  # shellcheck disable=SC2046
+  [ $(($(wc -c < "$stage"))) = 1 ] &&
+    [ "$(printf '%s' $(od -An -tx1 < "$stage"))" = "$to" ] ||
+    die 4 "this shell produced a wrong byte for $to; nothing written"
+  dd if="$stage" of="$PARAM_DEV" bs=1 seek=$SEL_OFF count=1 conv=notrunc,fsync 2>/dev/null ||
+    die 4 "write failed"
+  drop_caches
+  after=$(hexbytes $SEL_OFF 1)
+  [ "$after" = "$to" ] || die 4 "readback is '$after' after writing $to"
+  say "selector $from -> $to"
+  safety_warnings
+}
+
+safety_warnings() {
+  level=$(debug_level)
+  upload=$(hexbytes $UPLOAD_OFF 1)
+  case "$level" in
+    DLOW) ;;
+    DMID|DHIG) warn "debug_level is $level: a kernel panic enters upload mode, which waits for USB and never reboots on its own. Set it to LOW (see README)." ;;
+    *) warn "debug_level reads '$level', not a known value; this device layout may differ" ;;
+  esac
+  case "$upload" in
+    00) ;;
+    05) warn "force_upload is on (05): a panic enters upload mode. See README." ;;
+    *) warn "force_upload reads '$upload', not a known value" ;;
+  esac
+}
+
+# --- Commands ---------------------------------------------------------------
+
+cmd_status() {
+  sel=$(hexbytes $SEL_OFF 1)
+  case "$sel" in
+    02) meaning="armed: clean cold power-on starts recovery" ;;
+    00) meaning="not armed: clean cold power-on starts Android or charger mode" ;;
+    *)  meaning="unknown value" ;;
+  esac
+  echo "paramctl $VERSION"
+  echo "bootloader:   ${BOOTLOADER:-unknown}"
+  echo "param size:   $(param_size 2>/dev/null || echo '?')"
+  if supported; then echo "supported:    yes"; else echo "supported:    no ($REASON)"; fi
+  echo "selector:     $sel ($meaning)"
+  echo "debug_level:  $(debug_level)"
+  echo "force_upload: $(hexbytes $UPLOAD_OFF 1)"
+  safety_warnings
+}
+
+cmd_check() {
+  if supported; then say "supported"; return 0; fi
+  say "unsupported: $REASON"
+  return 2
+}
+
+# shellcheck disable=SC2046  # splitting the "sum  -" output is the point
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    set -- $(sha256sum < "$1")
+  elif command -v shasum >/dev/null 2>&1; then
+    set -- $(shasum -a 256 < "$1")
+  else
+    set --
+  fi
+  echo "${1:-}"
+}
+
+cmd_backup() {
+  dir=${1:-}
+  [ -n "$dir" ] || die 1 "backup needs a directory"
+  require_root
+  param_size >/dev/null || die 2 "cannot find the param partition"
+  mkdir -p "$dir" || die 4 "cannot create $dir"
+  stamp=$(date -u +%Y%m%dT%H%M%SZ)-$$
+  out="$dir/param-$stamp.img"
+  dd if="$PARAM_DEV" of="$out" bs=4096 2>/dev/null || die 4 "read failed"
+  dev_sum=$(sha256_of "$PARAM_DEV")
+  file_sum=$(sha256_of "$out")
+  case "$dev_sum" in
+    *[!0-9a-f]*|'') die 4 "cannot compute a sha256 (no sha256sum or shasum?)" ;;
+  esac
+  [ ${#dev_sum} = 64 ] || die 4 "cannot compute a sha256"
+  [ "$dev_sum" = "$file_sum" ] || die 4 "backup checksum differs from the partition"
+  echo "$file_sum  param-$stamp.img" > "$out.sha256"
+  echo "$out"
+}
+
+# --- Main -------------------------------------------------------------------
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --force) FORCE=1 ;;
+    --quiet) QUIET=1 ;;
+    --version) echo "$VERSION"; exit 0 ;;
+    -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -*) die 1 "unknown option $1" ;;
+    *) break ;;
+  esac
+  shift
+done
+
+[ $# -ge 1 ] || die 1 "missing command (status, check, backup, arm, disarm)"
+cmd=$1
+shift
+case "$cmd" in
+  backup) [ $# = 1 ] || die 1 "backup takes exactly one directory" ;;
+  *) [ $# = 0 ] || die 1 "unexpected arguments after $cmd (options go before the command)" ;;
+esac
+
+check_tools
+case "$cmd" in
+  status) cmd_status ;;
+  check)  cmd_check ;;
+  backup) cmd_backup "$@" ;;
+  arm)    set_selector 00 02 ;;
+  disarm) set_selector 02 00 ;;
+  *) die 1 "unknown command $cmd" ;;
+esac

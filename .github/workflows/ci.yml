@@ -1,0 +1,30 @@
+name: ci
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: tools
+        run: sudo apt-get install -y dash lz4 shellcheck
+      - name: shellcheck
+        run: shellcheck -s sh bin/paramctl build.sh tests/run.sh tests/run-wrapper.sh tests/vm/paramctl-test.sh
+      - name: paramctl
+        run: for s in sh dash bash; do tests/run.sh "$s"; done
+      - name: wrapper (host)
+        run: tests/run-wrapper.sh
+      - name: patch-boot
+        run: python3 -m unittest discover -s tests -p 'test_*.py'
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.15.2
+      - name: build
+        run: ./build.sh
+      - name: gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,7 @@
+# Bootloader versions on which a clean cold power-on with param[0] = 0x02 was
+# checked to start the recovery. paramctl refuses any other bootloader unless
+# given --force. One line per exact bootloader version:
+#   <ro.boot.bootloader> <param partition size in bytes> <free text>
+# The size, divided by 512, is what ./build.sh takes for the wrapper.
+# This list ships empty: add your own line once your device passes the checks
+# in docs/DEVICE-REPORT.md.
